@@ -12,8 +12,6 @@ from langchain_core.tools import tool
 
 from . import servicios as svc
 
-# Herramientas que operan sobre una unidad: el grafo inyecta la unidad del usuario
-# (principio de privilegio mínimo: un vecino solo ve y modifica lo suyo).
 HERRAMIENTAS_CON_UNIDAD = {
     "consultar_cuenta", "calcular_multa", "registrar_solicitud", "listar_solicitudes", "redactar_comunicado",
 }

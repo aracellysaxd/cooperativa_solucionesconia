@@ -14,9 +14,8 @@ RUTA_UNIDADES = BASE / "data" / "sistema" / "unidades.csv"
 RUTA_DB = BASE / "data" / "sistema" / "solicitudes.db"
 DIR_SALIDAS = BASE / "salidas"
 
-TOPE_MULTA_UF = 3.0  # Art. 46 del Reglamento
+TOPE_MULTA_UF = 3.0
 
-# Art. 24 (ruido): 1ª amonestación, 2ª 0,3 UF, 3ª 0,6 UF, 4ª y siguientes 1,0 UF
 ESCALA_RUIDO = [0.0, 0.3, 0.6, 1.0]
 TIPOS_MULTA = {
     "ruido": "Art. 24",

@@ -11,7 +11,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.document_loaders import PyPDFDirectoryLoader
 
-from agente.grafo import construir_grafo, texto
+from agente.grafo import construir_grafo, ejecutar_turno
 from agente.herramientas import crear_herramientas
 from agente.memoria import MemoriaLargoPlazo
 from agente.servicios import _cargar_unidades
@@ -30,7 +30,6 @@ if not os.getenv("GOOGLE_API_KEY"):
 def inicializar_agente():
     embeddings = SentenceTransformerEmbeddings(model_name="all-MiniLM-L6-v2")
 
-    # Base vectorial de actas y reglamento (se crea sola la primera vez)
     db_path = "./chroma_db"
     if not os.path.exists(db_path) or not os.listdir(db_path):
         docs = PyPDFDirectoryLoader("data/actas").load()
@@ -42,13 +41,12 @@ def inicializar_agente():
 
     llm = ChatGoogleGenerativeAI(model="gemini-3.5-flash-lite", temperature=0)
     herramientas = crear_herramientas(retriever)
-    ltm = MemoriaLargoPlazo(embeddings)  # memoria de largo plazo por unidad
+    ltm = MemoriaLargoPlazo(embeddings)
     return construir_grafo(llm, herramientas, ltm)
 
 
 grafo = inicializar_agente()
 
-# --- Barra lateral: identificación de la unidad y control de sesión ---
 with st.sidebar:
     st.header("Identificación")
     unidad = st.selectbox("Su unidad", sorted(_cargar_unidades().keys()))
@@ -76,13 +74,14 @@ if consulta := st.chat_input("¿Qué le gustaría consultar o solicitar?"):
         st.markdown(consulta)
     with st.chat_message("assistant"):
         with st.spinner("Pensando..."):
-            try:
-                config = {"configurable": {"thread_id": f"{unidad}-{st.session_state.sesion}"}}
-                resultado = grafo.invoke({"messages": [HumanMessage(content=consulta)], "unidad": unidad}, config=config)
-                respuesta = texto(resultado["messages"][-1].content)
-                traza = resultado.get("traza", [])
-            except Exception as e:
-                respuesta, traza = f"Ocurrió un error técnico: {e}", []
+            res = ejecutar_turno(
+                grafo,
+                consulta=consulta,
+                unidad=unidad,
+                thread_id=f"{unidad}-{st.session_state.sesion}",
+            )
+            respuesta = res["respuesta"]
+            traza = res["traza"]
         st.markdown(respuesta)
         if traza and ver_traza:
             with st.expander("Razonamiento del agente"):

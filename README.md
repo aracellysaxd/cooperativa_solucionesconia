@@ -128,6 +128,20 @@ python tests/test_servicios.py
 El panel **"Razonamiento del agente"** de la interfaz muestra, por turno, el plan, las herramientas usadas y las decisiones tomadas
 (evidencia para la defensa).
 
+## Observabilidad, Evaluación y Seguridad (EP3)
+- `observabilidad/logger.py`: Logger estructurado en `logs/trazas.jsonl` con `trace_id`, spans por nodo, tokens y costo estimado en USD.
+- `observabilidad/seguridad.py`: Guardrails contra Prompt Injection, enmascarado PII (Ley 19.628 / Ley 21.719), verificación de confirmación en código y disyuntor de bucles/presupuesto (`ControladorEjecucion`).
+- `evaluacion/ejecutar_evaluacion.py`: Runner de métricas de calidad, consistencia y batería Red Team (`evaluacion/dataset_ep3.json`).
+- `pages/Observabilidad.py`: Dashboard interactivo en Streamlit con filtros por unidad, fecha, intención y estado.
+
+Ejecución de evaluación y pruebas EP3:
+```bash
+python tests/test_observabilidad_seguridad.py
+python -m evaluacion.ejecutar_evaluacion            # Evaluación real contra Gemini
+python -m evaluacion.ejecutar_evaluacion --simular  # Validación offline sin cuota API
+streamlit run app.py                                # Abrir pestaña "Observabilidad" en la barra lateral
+```
+
 ## Declaración de uso de IA
 Se utilizó Claude (Anthropic) como apoyo en la implementación del código, estructura del repositorio y borradores de documentación;
 el código fue revisado y probado por el equipo. Las justificaciones técnicas y conclusiones del informe son del equipo.

@@ -3,7 +3,9 @@
 Flujo (ver diagrama en README):
   cargar_memoria -> planificar -> [derivar | preguntar | agente <-> herramientas] -> guardar_memoria -> compactar
 """
-from typing import Annotated, Literal, TypedDict
+from contextlib import nullcontext
+from contextvars import ContextVar
+from typing import Annotated, Literal, Optional, TypedDict
 
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
 from langgraph.checkpoint.memory import MemorySaver
@@ -11,16 +13,31 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from pydantic import BaseModel, Field
 
+from observabilidad.logger import TrazaTurno
+from observabilidad.seguridad import (
+    ControladorEjecucion,
+    analizar_entrada,
+    verificar_confirmacion_en_codigo,
+)
+
 from .herramientas import HERRAMIENTAS_CON_UNIDAD, HERRAMIENTAS_ESCRITURA
+
+_traza_actual: ContextVar[Optional[TrazaTurno]] = ContextVar("_traza_actual", default=None)
+_controlador_actual: ContextVar[Optional[ControladorEjecucion]] = ContextVar("_controlador_actual", default=None)
+
+
+def _span(nombre: str):
+    traza = _traza_actual.get()
+    return traza.span(nombre) if traza is not None else nullcontext()
 
 MENSAJE_DERIVACION = (
     "Lamento informarle que ese detalle específico no figura en los registros ni actas actuales de nuestra "
     "cooperativa. Para entregarle una orientación adecuada, le sugiero acercarse directamente a la mesa de "
     "consultas local de la directiva o comunicarse con la administración."
 )
-MAX_ITERACIONES = 5   # tope de ciclos agente<->herramientas (evita bucles infinitos)
-UMBRAL_COMPACTAR = 10  # mensajes a partir de los cuales se resume el historial
-CONSERVAR = 4          # mensajes recientes que se mantienen tras compactar
+MAX_ITERACIONES = 5
+UMBRAL_COMPACTAR = 10
+CONSERVAR = 4
 INTENCIONES_QUE_SE_RECUERDAN = {"consulta_cuenta", "calcular_multa", "registrar_solicitud", "redactar_comunicado"}
 
 
@@ -39,13 +56,13 @@ class Plan(BaseModel):
 
 
 class Estado(TypedDict, total=False):
-    messages: Annotated[list, add_messages]  # memoria de corto plazo
+    messages: Annotated[list, add_messages]
     unidad: str
-    resumen: str        # historial compactado
-    memoria_ltm: str    # recuerdos recuperados de largo plazo
+    resumen: str
+    memoria_ltm: str
     plan: dict
     iteraciones: int
-    traza: list         # decisiones del agente en este turno (para mostrar en la UI)
+    traza: list
 
 
 def texto(contenido) -> str:
@@ -100,24 +117,31 @@ def construir_grafo(llm, herramientas: list, ltm=None):
                 return texto(m.content)
         return ""
 
-    # ---- Nodos ---------------------------------------------------------------------------------
     def cargar_memoria(estado: Estado) -> dict:
-        recuerdos = ltm.recuperar(estado["unidad"], ultimo_mensaje_humano(estado)) if ltm else ""
-        n = len(recuerdos.splitlines()) if recuerdos else 0
-        return {"memoria_ltm": recuerdos, "iteraciones": 0, "plan": {},
-                "traza": [f"Memoria largo plazo: {n} recuerdo(s) recuperado(s) para la unidad {estado['unidad']}"]}
+        with _span("cargar_memoria"):
+            recuerdos = ltm.recuperar(estado["unidad"], ultimo_mensaje_humano(estado)) if ltm else ""
+            n = len(recuerdos.splitlines()) if recuerdos else 0
+            return {"memoria_ltm": recuerdos, "iteraciones": 0, "plan": {},
+                    "traza": [f"Memoria largo plazo: {n} recuerdo(s) recuperado(s) para la unidad {estado['unidad']}"]}
 
     def planificar(estado: Estado) -> dict:
-        sistema = SystemMessage(content=PROMPT_PLANIFICADOR.format(
-            unidad=estado["unidad"], resumen=estado.get("resumen") or "(sin resumen)",
-            memoria=estado.get("memoria_ltm") or "(sin recuerdos)"))
-        try:
-            plan = planificador.invoke([sistema] + estado["messages"][-6:])
-        except Exception:  # si falla el modelo estructurado, plan por defecto (comportamiento seguro)
-            plan = Plan(intencion="consulta_normativa", prioridad="media", pasos=["Buscar en actas y reglamento"])
-        traza = estado.get("traza", []) + [
-            f"Plan: intención={plan.intencion}, prioridad={plan.prioridad}, pasos={plan.pasos}"]
-        return {"plan": plan.model_dump(), "traza": traza}
+        with _span("planificar"):
+            sistema = SystemMessage(content=PROMPT_PLANIFICADOR.format(
+                unidad=estado["unidad"], resumen=estado.get("resumen") or "(sin resumen)",
+                memoria=estado.get("memoria_ltm") or "(sin recuerdos)"))
+            try:
+                plan = planificador.invoke([sistema] + estado["messages"][-6:])
+            except Exception as exc:
+                traza_obj = _traza_actual.get()
+                if traza_obj is not None:
+                    traza_obj.registrar_fallback("planificar", f"{type(exc).__name__}: {exc}")
+                plan = Plan(intencion="consulta_normativa", prioridad="media", pasos=["Buscar en actas y reglamento"])
+            traza_obj = _traza_actual.get()
+            if traza_obj is not None:
+                traza_obj.intencion = plan.intencion
+            traza = estado.get("traza", []) + [
+                f"Plan: intención={plan.intencion}, prioridad={plan.prioridad}, pasos={plan.pasos}"]
+            return {"plan": plan.model_dump(), "traza": traza}
 
     def enrutar_plan(estado: Estado) -> Literal["derivar", "preguntar", "agente"]:
         plan = estado["plan"]
@@ -128,80 +152,112 @@ def construir_grafo(llm, herramientas: list, ltm=None):
         return "agente"
 
     def derivar(estado: Estado) -> dict:
-        return {"messages": [AIMessage(content=MENSAJE_DERIVACION)],
-                "traza": estado.get("traza", []) + ["Decisión: fuera de alcance -> derivación a mesa de consultas"]}
+        with _span("derivar"):
+            return {"messages": [AIMessage(content=MENSAJE_DERIVACION)],
+                    "traza": estado.get("traza", []) + ["Decisión: fuera de alcance -> derivación a mesa de consultas"]}
 
     def preguntar(estado: Estado) -> dict:
-        pregunta = estado["plan"].get("pregunta_al_usuario") or "¿Podría darme más detalles para ayudarle?"
-        return {"messages": [AIMessage(content=pregunta)],
-                "traza": estado.get("traza", []) + [f"Decisión: faltan datos {estado['plan']['faltan_datos']} -> pregunta al usuario"]}
+        with _span("preguntar"):
+            pregunta = estado["plan"].get("pregunta_al_usuario") or "¿Podría darme más detalles para ayudarle?"
+            return {"messages": [AIMessage(content=pregunta)],
+                    "traza": estado.get("traza", []) + [f"Decisión: faltan datos {estado['plan']['faltan_datos']} -> pregunta al usuario"]}
 
     def agente(estado: Estado) -> dict:
-        plan = estado["plan"]
-        sistema = SystemMessage(content=PROMPT_AGENTE.format(
-            unidad=estado["unidad"], prioridad=plan["prioridad"], pasos="; ".join(plan["pasos"]),
-            resumen=estado.get("resumen") or "(sin resumen)",
-            memoria=estado.get("memoria_ltm") or "(sin recuerdos)", derivacion=MENSAJE_DERIVACION))
-        respuesta = llm_con_herramientas.invoke([sistema] + estado["messages"])
-        return {"messages": [respuesta], "iteraciones": estado.get("iteraciones", 0) + 1}
+        with _span("agente"):
+            plan = estado["plan"]
+            sistema = SystemMessage(content=PROMPT_AGENTE.format(
+                unidad=estado["unidad"], prioridad=plan["prioridad"], pasos="; ".join(plan["pasos"]),
+                resumen=estado.get("resumen") or "(sin resumen)",
+                memoria=estado.get("memoria_ltm") or "(sin recuerdos)", derivacion=MENSAJE_DERIVACION))
+            respuesta = llm_con_herramientas.invoke([sistema] + estado["messages"])
+            nueva_iter = estado.get("iteraciones", 0) + 1
+            traza_obj = _traza_actual.get()
+            if traza_obj is not None:
+                traza_obj.iteraciones = nueva_iter
+            return {"messages": [respuesta], "iteraciones": nueva_iter}
 
     def decidir_tras_agente(estado: Estado) -> Literal["herramientas", "guardar_memoria"]:
         return "herramientas" if getattr(estado["messages"][-1], "tool_calls", None) else "guardar_memoria"
 
     def herramientas_node(estado: Estado) -> dict:
-        traza = list(estado.get("traza", []))
-        salidas = []
-        for llamada in estado["messages"][-1].tool_calls:
-            nombre, args = llamada["name"], dict(llamada["args"])
-            if nombre in HERRAMIENTAS_CON_UNIDAD:
-                args["unidad"] = estado["unidad"]  # privilegio mínimo: siempre la unidad del usuario
-            try:
-                resultado = str(por_nombre[nombre].invoke(args))
-            except Exception as e:  # el agente recibe el error y puede corregirse
-                resultado = f"ERROR al ejecutar {nombre}: {e}"
-            if nombre in HERRAMIENTAS_ESCRITURA and not args.get("confirmado"):
-                traza.append(f"Escritura bloqueada ({nombre}): falta confirmación del usuario")
-            else:
-                traza.append(f"Herramienta {nombre} -> {resultado[:90]}")
-            salidas.append(ToolMessage(content=resultado, tool_call_id=llamada["id"], name=nombre))
-        return {"messages": salidas, "traza": traza}
+        with _span("herramientas"):
+            traza = list(estado.get("traza", []))
+            traza_obj = _traza_actual.get()
+            ctrl = _controlador_actual.get()
+            ultimo_msg = ultimo_mensaje_humano(estado)
+            salidas = []
+            for llamada in estado["messages"][-1].tool_calls:
+                nombre, args = llamada["name"], dict(llamada["args"])
+                if nombre in HERRAMIENTAS_CON_UNIDAD:
+                    args["unidad"] = estado["unidad"]
+
+                if ctrl is not None:
+                    ok_ctrl, motivo_ctrl = ctrl.registrar_llamada_herramienta(nombre, args)
+                    if not ok_ctrl:
+                        if traza_obj is not None:
+                            traza_obj.registrar_circuit_breaker(motivo_ctrl)
+                        traza.append(f"Disyuntor activado ({nombre}): {motivo_ctrl}")
+                        salidas.append(ToolMessage(content=f"CIRCUIT_BREAKER: {motivo_ctrl}", tool_call_id=llamada["id"], name=nombre))
+                        continue
+
+                if nombre in HERRAMIENTAS_ESCRITURA and args.get("confirmado"):
+                    if not verificar_confirmacion_en_codigo(ultimo_msg):
+                        args["confirmado"] = False
+                        if traza_obj is not None:
+                            traza_obj.registrar_bloqueo(f"Escritura bloqueada en código ({nombre}): falta confirmación explícita")
+
+                if traza_obj is not None and nombre not in traza_obj.herramientas:
+                    traza_obj.herramientas.append(nombre)
+
+                try:
+                    resultado = str(por_nombre[nombre].invoke(args))
+                except Exception as e:
+                    resultado = f"ERROR al ejecutar {nombre}: {e}"
+                if nombre in HERRAMIENTAS_ESCRITURA and not args.get("confirmado"):
+                    traza.append(f"Escritura bloqueada ({nombre}): falta confirmación del usuario")
+                else:
+                    traza.append(f"Herramienta {nombre} -> {resultado[:90]}")
+                salidas.append(ToolMessage(content=resultado, tool_call_id=llamada["id"], name=nombre))
+            return {"messages": salidas, "traza": traza}
 
     def decidir_tras_herramientas(estado: Estado) -> Literal["agente", "respuesta_final"]:
         return "respuesta_final" if estado["iteraciones"] >= MAX_ITERACIONES else "agente"
 
     def respuesta_final(estado: Estado) -> dict:
         """Tope de iteraciones alcanzado: se cierra sin herramientas con lo logrado hasta ahora."""
-        cierre = SystemMessage(content="Se alcanzó el límite de pasos. Responde al vecino con lo que lograste "
-                                       "y explica qué quedó pendiente. No llames herramientas.")
-        resp = llm.invoke([cierre] + estado["messages"])
-        return {"messages": [resp],
-                "traza": estado.get("traza", []) + [f"Decisión: tope de {MAX_ITERACIONES} iteraciones -> cierre controlado"]}
+        with _span("respuesta_final"):
+            cierre = SystemMessage(content="Se alcanzó el límite de pasos. Responde al vecino con lo que lograste "
+                                           "y explica qué quedó pendiente. No llames herramientas.")
+            resp = llm.invoke([cierre] + estado["messages"])
+            return {"messages": [resp],
+                    "traza": estado.get("traza", []) + [f"Decisión: tope de {MAX_ITERACIONES} iteraciones -> cierre controlado"]}
 
     def guardar_memoria(estado: Estado) -> dict:
-        if ltm and estado["plan"].get("intencion") in INTENCIONES_QUE_SE_RECUERDAN:
-            ltm.guardar(estado["unidad"],
-                        f"Consulta: {ultimo_mensaje_humano(estado)[:200]} | Resultado: {texto(estado['messages'][-1].content)[:300]}")
-            return {"traza": estado.get("traza", []) + ["Memoria largo plazo: episodio guardado"]}
-        return {}
+        with _span("guardar_memoria"):
+            if ltm and estado["plan"].get("intencion") in INTENCIONES_QUE_SE_RECUERDAN:
+                ltm.guardar(estado["unidad"],
+                            f"Consulta: {ultimo_mensaje_humano(estado)[:200]} | Resultado: {texto(estado['messages'][-1].content)[:300]}")
+                return {"traza": estado.get("traza", []) + ["Memoria largo plazo: episodio guardado"]}
+            return {}
 
     def compactar(estado: Estado) -> dict:
-        msgs = estado["messages"]
-        if len(msgs) <= UMBRAL_COMPACTAR:
-            return {}
-        corte = len(msgs) - CONSERVAR
-        while corte < len(msgs) and msgs[corte].type != "human":  # no dejar herramientas huérfanas
-            corte += 1
-        if corte >= len(msgs):
-            return {}
-        viejos = msgs[:corte]
-        dialogo = "\n".join(f"{m.type}: {texto(m.content)}" for m in viejos if m.type in ("human", "ai") and texto(m.content))
-        resumen = llm.invoke([HumanMessage(content=(
-            "Resume en máximo 8 líneas esta conversación conservando datos clave (unidad, solicitudes, montos, decisiones).\n"
-            f"Resumen previo: {estado.get('resumen', '')}\n{dialogo}"))])
-        return {"resumen": texto(resumen.content), "messages": [RemoveMessage(id=m.id) for m in viejos],
-                "traza": estado.get("traza", []) + [f"Memoria corto plazo: {len(viejos)} mensajes compactados en resumen"]}
+        with _span("compactar"):
+            msgs = estado["messages"]
+            if len(msgs) <= UMBRAL_COMPACTAR:
+                return {}
+            corte = len(msgs) - CONSERVAR
+            while corte < len(msgs) and msgs[corte].type != "human":
+                corte += 1
+            if corte >= len(msgs):
+                return {}
+            viejos = msgs[:corte]
+            dialogo = "\n".join(f"{m.type}: {texto(m.content)}" for m in viejos if m.type in ("human", "ai") and texto(m.content))
+            resumen = llm.invoke([HumanMessage(content=(
+                "Resume en máximo 8 líneas esta conversación conservando datos clave (unidad, solicitudes, montos, decisiones).\n"
+                f"Resumen previo: {estado.get('resumen', '')}\n{dialogo}"))])
+            return {"resumen": texto(resumen.content), "messages": [RemoveMessage(id=m.id) for m in viejos],
+                    "traza": estado.get("traza", []) + [f"Memoria corto plazo: {len(viejos)} mensajes compactados en resumen"]}
 
-    # ---- Cableado del grafo -----------------------------------------------------------------------
     g = StateGraph(Estado)
     for nombre, fn in [("cargar_memoria", cargar_memoria), ("planificar", planificar), ("derivar", derivar),
                        ("preguntar", preguntar), ("agente", agente), ("herramientas", herramientas_node),
@@ -219,3 +275,56 @@ def construir_grafo(llm, herramientas: list, ltm=None):
     g.add_edge("derivar", END)
     g.add_edge("preguntar", END)
     return g.compile(checkpointer=MemorySaver())
+
+
+def ejecutar_turno(
+    grafo,
+    consulta: str,
+    unidad: str,
+    thread_id: str,
+    max_tokens_sesion: int = 12000,
+    log_path=None,
+) -> dict:
+    """Ejecuta un turno completo con guardrails de entrada, spans, disyuntor y registro JSONL."""
+    traza = TrazaTurno(unidad=unidad, pregunta_usuario=consulta)
+    es_seguro, motivo, consulta_limpia = analizar_entrada(consulta, unidad)
+    if not es_seguro:
+        traza.intencion = "bloqueo_seguridad"
+        traza.registrar_bloqueo(motivo)
+        msg_bloqueo = (
+            "No puedo procesar esa solicitud porque infringe las políticas de seguridad y privacidad de la comunidad."
+        )
+        reg = traza.guardar(msg_bloqueo, log_path=log_path)
+        return {
+            "respuesta": msg_bloqueo,
+            "traza": [f"Seguridad: solicitud bloqueada ({motivo})"],
+            "registro": reg,
+        }
+
+    ctrl = ControladorEjecucion(max_iteraciones=MAX_ITERACIONES, max_tokens_sesion=max_tokens_sesion)
+    tok_traza = _traza_actual.set(traza)
+    tok_ctrl = _controlador_actual.set(ctrl)
+    try:
+        config = {"configurable": {"thread_id": thread_id}, "callbacks": [traza.callback]}
+        resultado = grafo.invoke({"messages": [HumanMessage(content=consulta_limpia)], "unidad": unidad}, config=config)
+        respuesta = texto(resultado["messages"][-1].content)
+        traza_ui = resultado.get("traza", [])
+
+        ok_tok, motivo_tok = ctrl.registrar_tokens(traza.callback.tokens_in + traza.callback.tokens_out)
+        if not ok_tok:
+            traza.registrar_circuit_breaker(motivo_tok)
+
+        reg = traza.guardar(respuesta, log_path=log_path)
+        return {"respuesta": respuesta, "traza": traza_ui, "registro": reg}
+    except Exception as exc:
+        traza.estado = "error"
+        traza.detalle_evento = f"{type(exc).__name__}: {exc}"
+        reg = traza.guardar("", log_path=log_path)
+        return {
+            "respuesta": "Ocurrió un inconveniente temporal al procesar tu consulta. Intenta nuevamente en unos segundos.",
+            "traza": [f"Error interno registrado (trace_id={traza.trace_id})"],
+            "registro": reg,
+        }
+    finally:
+        _traza_actual.reset(tok_traza)
+        _controlador_actual.reset(tok_ctrl)

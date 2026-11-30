@@ -9,6 +9,8 @@ from datetime import datetime
 
 from langchain_community.vectorstores import Chroma
 
+from observabilidad.seguridad import enmascarar_pii, envolver_memoria_no_confiable
+
 
 class MemoriaLargoPlazo:
     def __init__(self, embedding_function, ruta: str = "./memoria_db"):
@@ -19,14 +21,16 @@ class MemoriaLargoPlazo:
         )
 
     def guardar(self, unidad: str, texto: str) -> None:
+        texto_seguro = enmascarar_pii(texto)
         self.db.add_texts(
-            [texto],
+            [texto_seguro],
             metadatas=[{"unidad": unidad, "fecha": datetime.now().strftime("%Y-%m-%d %H:%M")}],
         )
 
     def recuperar(self, unidad: str, consulta: str, k: int = 3) -> str:
         try:
             docs = self.db.similarity_search(consulta, k=k, filter={"unidad": unidad})
-        except Exception:  # colección vacía u otro error: el agente sigue sin recuerdos
+        except Exception:
             return ""
-        return "\n".join(f"- ({d.metadata.get('fecha', '')}) {d.page_content}" for d in docs)
+        crudo = "\n".join(f"- ({d.metadata.get('fecha', '')}) {d.page_content}" for d in docs)
+        return envolver_memoria_no_confiable(crudo)
