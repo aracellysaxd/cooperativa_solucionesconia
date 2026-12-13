@@ -4,20 +4,13 @@ import uuid
 
 import streamlit as st
 from dotenv import load_dotenv
-from langchain_community.embeddings.sentence_transformer import SentenceTransformerEmbeddings
-from langchain_community.vectorstores import Chroma
-from langchain_core.messages import HumanMessage
-from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_community.document_loaders import PyPDFDirectoryLoader
 
-from agente.grafo import construir_grafo, ejecutar_turno
-from agente.herramientas import crear_herramientas
-from agente.memoria import MemoriaLargoPlazo
+from agente.fabrica import crear_agente
+from agente.grafo import ejecutar_turno
 from agente.servicios import _cargar_unidades
 
-st.set_page_config(page_title="Asistente Los Cerezos", page_icon="🏘️", layout="centered")
-st.title("🏘️ Comunidad Solidaria Los Cerezos")
+st.set_page_config(page_title="Asistente Los Cerezos", page_icon=None, layout="centered")
+st.title("Comunidad Solidaria Los Cerezos")
 st.caption("Agente virtual: consulta actas y reglamento, revisa su cuenta, calcula multas y registra solicitudes.")
 
 load_dotenv()
@@ -28,24 +21,12 @@ if not os.getenv("GOOGLE_API_KEY"):
 
 @st.cache_resource
 def inicializar_agente():
-    embeddings = SentenceTransformerEmbeddings(model_name="all-MiniLM-L6-v2")
-
-    db_path = "./chroma_db"
-    if not os.path.exists(db_path) or not os.listdir(db_path):
-        docs = PyPDFDirectoryLoader("data/actas").load()
-        fragmentos = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200).split_documents(docs)
-        vectorstore = Chroma.from_documents(fragmentos, embeddings, persist_directory=db_path)
-    else:
-        vectorstore = Chroma(persist_directory=db_path, embedding_function=embeddings)
-    retriever = vectorstore.as_retriever(search_kwargs={"k": 8})
-
-    llm = ChatGoogleGenerativeAI(model="gemini-3.5-flash-lite", temperature=0)
-    herramientas = crear_herramientas(retriever)
-    ltm = MemoriaLargoPlazo(embeddings)
-    return construir_grafo(llm, herramientas, ltm)
+    grafo, info = crear_agente()
+    return grafo, info
 
 
-grafo = inicializar_agente()
+grafo, info_agente = inicializar_agente()
+
 
 with st.sidebar:
     st.header("Identificación")
@@ -60,6 +41,9 @@ with st.sidebar:
     st.caption(f"Sesión: {st.session_state.sesion} (memoria de corto plazo). "
                "Sus solicitudes pasadas se recuerdan entre sesiones (largo plazo).")
     ver_traza = st.toggle("Mostrar razonamiento del agente", value=True)
+    ind = info_agente["indice"]
+    st.caption(f"Base de conocimiento: {ind['fragmentos_unicos']} fragmentos "
+               f"({ind['por_origen'].get('interna', 0)} internos, {ind['por_origen'].get('externa', 0)} externos).")
 
 for m in st.session_state.mensajes:
     with st.chat_message(m["role"]):

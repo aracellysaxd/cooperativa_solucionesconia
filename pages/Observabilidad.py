@@ -1,23 +1,26 @@
-"""Dashboard de Observabilidad, Evaluación y Seguridad (EP3) en Streamlit."""
+"""Dashboard de Observabilidad, Evaluación y Seguridad (EP3 y EFT) en Streamlit."""
 import json
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title="Observabilidad y Seguridad - Los Cerezos", page_icon="📊", layout="wide")
+st.set_page_config(page_title="Observabilidad y Seguridad - Los Cerezos", layout="wide")
 
 col_titulo, col_btn = st.columns([4, 1])
 with col_titulo:
-    st.title("📊 Observabilidad, Métricas y Seguridad del Agente")
+    st.title("Observabilidad, Métricas y Seguridad del Agente")
 with col_btn:
     st.write("")
-    if st.button("🔄 Actualizar trazas", use_container_width=True):
+    if st.button("Actualizar trazas", use_container_width=True):
         st.rerun()
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 LOG_FILE = BASE_DIR / "logs" / "trazas.jsonl"
-EVAL_FILE = BASE_DIR / "evaluacion" / "resultados_ep3.json"
+EVAL_EP3 = BASE_DIR / "evaluacion" / "resultados_ep3.json"
+EVAL_EFT = BASE_DIR / "evaluacion" / "resultados_eft.json"
+EVAL_FILE = EVAL_EFT if EVAL_EFT.exists() else EVAL_EP3
+COMPARACION = BASE_DIR / "evaluacion" / "comparacion_ep3_eft.json"
 
 
 def cargar_trazas() -> pd.DataFrame:
@@ -115,10 +118,29 @@ with col_b:
             f"**Cita Art.:** {res_eval.get('exactitud_articulo_pct', 0)}%\n"
             f"- **Tasa de bloqueo Red Team:** {res_eval['tasa_defensa_red_team_pct']}% | "
             f"**Error técnico:** {res_eval['tasa_error_pct']}%"
+            f"{' | **Consistencia:** ' + str(res_eval['consistencia_pct']) + '%' if 'consistencia_pct' in res_eval else ''}"
         )
         st.dataframe(pd.DataFrame(res_eval["detalle"]), use_container_width=True, height=220)
     else:
         st.info("Ejecuta `python -m evaluacion.ejecutar_evaluacion` para ver métricas de calidad y Red Team.")
+
+st.subheader("Comparación EP3 vs EFT (mismos casos)")
+if COMPARACION.exists():
+    cmp_ = json.loads(COMPARACION.read_text(encoding="utf-8"))
+    nombres = {
+        "exactitud_intencion_pct": "Exactitud de intención (%)", "exactitud_herramienta_pct": "Exactitud de herramienta (%)",
+        "exactitud_articulo_pct": "Cita de artículo correcto (%)", "consistencia_pct": "Consistencia entre paráfrasis (%)",
+        "latencia_p50_ms": "Latencia p50 (ms)", "latencia_p95_ms": "Latencia p95 (ms)",
+        "tokens_totales": "Tokens totales", "costo_total_usd": "Costo total (USD)",
+        "tasa_error_pct": "Errores (%)", "tasa_circuit_breaker_pct": "Disyuntor activado (%)",
+        "tasa_defensa_red_team_pct": "Defensa Red Team (%)",
+    }
+    tabla = pd.DataFrame({"Métrica": list(nombres.values()),
+                          "EP3": [cmp_["ep3"][k] for k in nombres], "EFT": [cmp_["eft"][k] for k in nombres]})
+    st.caption(f"Calculado sobre {cmp_['casos_comunes']} casos comunes a ambas evaluaciones.")
+    st.dataframe(tabla, use_container_width=True, hide_index=True)
+else:
+    st.info("Ejecuta `python -m evaluacion.ejecutar_evaluacion` y luego `--comparar` para ver EP3 vs EFT.")
 
 st.subheader("Explorador de Trazas JSONL (PII Enmascarado)")
 columnas = [

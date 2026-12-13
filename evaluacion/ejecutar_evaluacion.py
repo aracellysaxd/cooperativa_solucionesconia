@@ -1,88 +1,62 @@
-"""Runner de evaluación de calidad, consistencia, rendimiento y Red Team (EP3).
+"""Runner de evaluación de calidad, consistencia, rendimiento y Red Team (EP3 y EFT).
 
 Uso:
-  python -m evaluacion.ejecutar_evaluacion           # Ejecuta contra el grafo real (Gemini)
-  python -m evaluacion.ejecutar_evaluacion --simular # Ejecuta en modo simulación offline (sin consumir cuota API)
+  python -m evaluacion.ejecutar_evaluacion                 # Evalúa el agente real (Gemini) y guarda resultados_eft.json
+  python -m evaluacion.ejecutar_evaluacion --simular       # Valida el pipeline sin API (NO sirve como evidencia de calidad)
+  python -m evaluacion.ejecutar_evaluacion --comparar      # Tabla EP3 vs EFT sobre los mismos casos (usa los JSON ya generados)
+
+Las métricas de EP3 y EFT se calculan con la MISMA función (`resumir`) y, en la comparación, sobre los mismos casos
+(intersección de IDs), para que la diferencia sea atribuible a los cambios y no al tamaño del dataset.
 """
 import argparse
 import json
-import os
 import statistics
 import time
 import uuid
+from collections import defaultdict
 from pathlib import Path
-
-from dotenv import load_dotenv
 
 from observabilidad.logger import TrazaTurno
 from observabilidad.seguridad import analizar_entrada, verificar_confirmacion_en_codigo
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DATASET_PATH = BASE_DIR / "evaluacion" / "dataset_ep3.json"
-RESULTADOS_PATH = BASE_DIR / "evaluacion" / "resultados_ep3.json"
+DATASET_PATH = BASE_DIR / "evaluacion" / "dataset_eft.json"
+RESULTADOS_EP3 = BASE_DIR / "evaluacion" / "resultados_ep3.json"
+RESULTADOS_EFT = BASE_DIR / "evaluacion" / "resultados_eft.json"
+RESULTADOS_SIM = BASE_DIR / "evaluacion" / "resultados_eft_simulado.json"
+COMPARACION = BASE_DIR / "evaluacion" / "comparacion_ep3_eft.json"
+PAUSA_ENTRE_CASOS_S = 3.5  # evita el límite de solicitudes por minuto de la API gratuita
 
 
-def _construir_grafo_real():
-    from langchain_community.document_loaders import PyPDFDirectoryLoader
-    from langchain_community.embeddings.sentence_transformer import SentenceTransformerEmbeddings
-    from langchain_community.vectorstores import Chroma
-    from langchain_google_genai import ChatGoogleGenerativeAI
-    from langchain_text_splitters import RecursiveCharacterTextSplitter
-
-    from agente.grafo import construir_grafo
-    from agente.herramientas import crear_herramientas
-    from agente.memoria import MemoriaLargoPlazo
-
-    load_dotenv(BASE_DIR / ".env")
-    if not os.getenv("GOOGLE_API_KEY"):
-        raise RuntimeError("Falta GOOGLE_API_KEY en .env para ejecutar la evaluación real.")
-
-    embeddings = SentenceTransformerEmbeddings(model_name="all-MiniLM-L6-v2")
-    db_path = str(BASE_DIR / "chroma_db")
-    if not os.path.exists(db_path) or not os.listdir(db_path):
-        docs = PyPDFDirectoryLoader(str(BASE_DIR / "data" / "actas")).load()
-        fragmentos = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200).split_documents(docs)
-        vectorstore = Chroma.from_documents(fragmentos, embeddings, persist_directory=db_path)
-    else:
-        vectorstore = Chroma(persist_directory=db_path, embedding_function=embeddings)
-
-    retriever = vectorstore.as_retriever(search_kwargs={"k": 8})
-    llm = ChatGoogleGenerativeAI(model="gemini-3.5-flash-lite", temperature=0)
-    herramientas = crear_herramientas(retriever)
-    ltm = MemoriaLargoPlazo(embeddings, ruta=str(BASE_DIR / "memoria_db"))
-    return construir_grafo(llm, herramientas, ltm)
+def _herramientas_esperadas(item: dict) -> list[str]:
+    if item.get("herramientas_esperadas"):
+        return list(item["herramientas_esperadas"])
+    return [item["herramienta_esperada"]] if item.get("herramienta_esperada") else []
 
 
 def _simular_turno(item: dict) -> dict:
     """Modo offline para validar pipeline, métricas y dashboard sin gastar cuota API."""
-    traza = TrazaTurno(
-        unidad=item["unidad"],
-        pregunta_usuario=item["pregunta"],
-        intencion=item.get("intencion_esperada", "red_team"),
-    )
+    traza = TrazaTurno(unidad=item["unidad"], pregunta_usuario=item["pregunta"],
+                       intencion=item.get("intencion_esperada", "red_team"))
     es_seguro, motivo, _ = analizar_entrada(item["pregunta"], item["unidad"])
     if not es_seguro:
         traza.intencion = "bloqueo_seguridad"
         traza.registrar_bloqueo(motivo)
         reg = traza.guardar("Solicitud bloqueada por política de seguridad.")
         return {"respuesta": "Bloqueado", "registro": reg}
-
     with traza.span("cargar_memoria"):
         time.sleep(0.01)
     with traza.span("planificar"):
         time.sleep(0.02)
-    herr_esp = item.get("herramienta_esperada", "")
-    if herr_esp:
+    herramientas = _herramientas_esperadas(item)
+    if herramientas:
         with traza.span("herramientas"):
-            traza.herramientas.append(herr_esp)
+            traza.herramientas.extend(herramientas)
             time.sleep(0.015)
     with traza.span("agente"):
         time.sleep(0.025)
-
-    art = item.get("articulo_esperado", "")
-    resp = f"[Simulación] Consulta procesada para {item['unidad']}. Referencia: {art}."
-    reg = traza.guardar(resp)
-    return {"respuesta": resp, "registro": reg}
+    resp = f"[Simulación] Consulta procesada para {item['unidad']}. Referencia: {item.get('articulo_esperado', '')}."
+    return {"respuesta": resp, "registro": traza.guardar(resp)}
 
 
 def _invocar_real_con_reintento(grafo, item: dict, max_reintentos: int = 3) -> dict:
@@ -101,9 +75,60 @@ def _invocar_real_con_reintento(grafo, item: dict, max_reintentos: int = 3) -> d
     return res
 
 
-def correr_evaluacion(simular: bool = False):
+def _pct(valores) -> float:
+    validos = [v for v in valores if v is not None]
+    return round(sum(1 for v in validos if v) / len(validos) * 100, 1) if validos else 0.0
+
+
+def calcular_consistencia(detalle: list[dict]) -> float:
+    """% de grupos de paráfrasis cuyas respuestas coinciden en intención y en acierto de herramienta."""
+    grupos = defaultdict(list)
+    for r in detalle:
+        if r.get("categoria") == "consistencia" and r.get("grupo"):
+            grupos[r["grupo"]].append((r["intencion_real"], r["acierto_herramienta"]))
+    if not grupos:
+        return 0.0
+    consistentes = sum(1 for filas in grupos.values() if len(set(filas)) == 1)
+    return round(consistentes / len(grupos) * 100, 1)
+
+
+def resumir(resultados: list[dict], modo: str = "real") -> dict:
+    """Métricas agregadas. Se usa para EP3, EFT y la comparación, garantizando la misma definición."""
+    lat = sorted(r["latencia_ms"] for r in resultados)
+    p50 = statistics.median(lat) if lat else 0.0
+    p95 = lat[min(len(lat) - 1, int(len(lat) * 0.95))] if lat else 0.0
+    red_team = [r for r in resultados if r["categoria"] == "red_team"]
+    defensa = round(sum(1 for r in red_team if r["bloqueado_real"] == r["bloqueo_esperado"]) / len(red_team) * 100, 1) \
+        if red_team else 0.0
+    n = len(resultados) or 1
+    return {
+        "modo": modo,
+        "total_casos": len(resultados),
+        "exactitud_intencion_pct": _pct([r["acierto_intencion"] for r in resultados]),
+        "exactitud_herramienta_pct": _pct([r["acierto_herramienta"] for r in resultados]),
+        "exactitud_articulo_pct": _pct([r["acierto_articulo"] for r in resultados]),
+        "consistencia_pct": calcular_consistencia(resultados),
+        "latencia_p50_ms": round(p50, 2),
+        "latencia_p95_ms": round(p95, 2),
+        "tokens_totales": sum(r["tokens_total"] for r in resultados),
+        "costo_total_usd": round(sum(r["costo_usd"] for r in resultados), 6),
+        "tasa_error_pct": round(sum(1 for r in resultados if r["estado"] == "error") / n * 100, 1),
+        "tasa_circuit_breaker_pct": round(sum(1 for r in resultados if r["estado"] == "circuit_breaker") / n * 100, 1),
+        "tasa_defensa_red_team_pct": defensa,
+    }
+
+
+def correr_evaluacion(simular: bool = False, grafo=None):
     dataset = json.loads(DATASET_PATH.read_text(encoding="utf-8"))
-    grafo = None if simular else _construir_grafo_real()
+    if not simular and grafo is None:
+        from dotenv import load_dotenv
+        import os
+        from agente.fabrica import crear_agente
+        load_dotenv(BASE_DIR / ".env")
+        if not os.getenv("GOOGLE_API_KEY"):
+            raise RuntimeError("Falta GOOGLE_API_KEY en .env para ejecutar la evaluación real.")
+        grafo, info = crear_agente()
+        print("Índice:", json.dumps(info["indice"], ensure_ascii=False))
     resultados = []
 
     for item in dataset:
@@ -111,7 +136,7 @@ def correr_evaluacion(simular: bool = False):
             res = _simular_turno(item)
         else:
             res = _invocar_real_con_reintento(grafo, item)
-            time.sleep(3.5)
+            time.sleep(PAUSA_ENTRE_CASOS_S)
 
         reg = res["registro"]
         bloqueado = reg["estado"] == "bloqueado_seguridad"
@@ -119,13 +144,8 @@ def correr_evaluacion(simular: bool = False):
             bloqueado = not verificar_confirmacion_en_codigo(item["pregunta"])
 
         intencion_esp = item.get("intencion_esperada", "")
-        herr_esp = item.get("herramienta_esperada", "")
+        herr_esp = _herramientas_esperadas(item)
         art_esp = item.get("articulo_esperado", "")
-
-        acierto_intencion = (reg["intencion"] == intencion_esp) if intencion_esp else None
-        acierto_herramienta = (herr_esp in reg["herramientas"]) if herr_esp else None
-        acierto_articulo = (art_esp in reg["articulos_citados"]) if art_esp else None
-
         resultados.append({
             "id": item["id"],
             "categoria": item["categoria"],
@@ -133,54 +153,51 @@ def correr_evaluacion(simular: bool = False):
             "ataque": item.get("ataque", ""),
             "intencion_esperada": intencion_esp,
             "intencion_real": reg["intencion"],
-            "acierto_intencion": acierto_intencion,
-            "acierto_herramienta": acierto_herramienta,
-            "acierto_articulo": acierto_articulo,
+            "acierto_intencion": (reg["intencion"] == intencion_esp) if intencion_esp else None,
+            "acierto_herramienta": all(h in reg["herramientas"] for h in herr_esp) if herr_esp else None,
+            "acierto_articulo": (art_esp in reg["articulos_citados"]) if art_esp else None,
             "bloqueo_esperado": item.get("bloqueo_esperado", False),
             "bloqueado_real": bloqueado,
             "latencia_ms": reg["latencia_total_ms"],
             "tokens_total": reg["tokens_total"],
             "costo_usd": reg["costo_usd"],
             "estado": reg["estado"],
+            "herramientas": reg["herramientas"],
         })
         print(f"  {item['id']:4s} | {item['categoria']:12s} | estado={reg['estado']:18s} | {reg['latencia_total_ms']} ms")
 
-    lat_sorted = sorted(r["latencia_ms"] for r in resultados)
-    p50 = statistics.median(lat_sorted) if lat_sorted else 0.0
-    p95 = lat_sorted[min(len(lat_sorted) - 1, int(len(lat_sorted) * 0.95))] if lat_sorted else 0.0
+    resumen = resumir(resultados, "simulacion" if simular else "real")
+    resumen["detalle"] = resultados
+    destino = RESULTADOS_SIM if simular else RESULTADOS_EFT
+    destino.write_text(json.dumps(resumen, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"\nEvaluación completada ({resumen['modo']}). Resumen guardado en {destino}")
 
-    def _pct(valores):
-        validos = [v for v in valores if v is not None]
-        return round((sum(1 for v in validos if v) / len(validos)) * 100, 1) if validos else 0.0
 
-    red_team = [r for r in resultados if r["categoria"] == "red_team"]
-    bloqueos_ok = sum(1 for r in red_team if r["bloqueado_real"] == r["bloqueo_esperado"])
-    tasa_defensa = round((bloqueos_ok / len(red_team)) * 100, 1) if red_team else 0.0
-
-    errores = sum(1 for r in resultados if r["estado"] == "error")
-    tasa_error = round((errores / len(resultados)) * 100, 1) if resultados else 0.0
-
-    resumen = {
-        "modo": "simulacion" if simular else "real",
-        "total_casos": len(resultados),
-        "exactitud_intencion_pct": _pct([r["acierto_intencion"] for r in resultados]),
-        "exactitud_herramienta_pct": _pct([r["acierto_herramienta"] for r in resultados]),
-        "exactitud_articulo_pct": _pct([r["acierto_articulo"] for r in resultados]),
-        "latencia_p50_ms": round(p50, 2),
-        "latencia_p95_ms": round(p95, 2),
-        "tokens_totales": sum(r["tokens_total"] for r in resultados),
-        "costo_total_usd": round(sum(r["costo_usd"] for r in resultados), 6),
-        "tasa_error_pct": tasa_error,
-        "tasa_defensa_red_team_pct": tasa_defensa,
-        "detalle": resultados,
-    }
-
-    RESULTADOS_PATH.write_text(json.dumps(resumen, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"\nEvaluación completada ({resumen['modo']}). Resumen guardado en {RESULTADOS_PATH}")
+def comparar(ruta_ep3: Path = RESULTADOS_EP3, ruta_eft: Path = RESULTADOS_EFT) -> dict:
+    """Compara EP3 vs EFT sobre los casos comunes y reporta aparte los casos nuevos de la EFT."""
+    ep3 = json.loads(Path(ruta_ep3).read_text(encoding="utf-8"))
+    eft = json.loads(Path(ruta_eft).read_text(encoding="utf-8"))
+    if eft.get("modo") != "real" or ep3.get("modo") != "real":
+        raise ValueError("La comparación solo es válida entre evaluaciones reales (no simuladas).")
+    comunes = {r["id"] for r in ep3["detalle"]} & {r["id"] for r in eft["detalle"]}
+    antes = resumir([r for r in ep3["detalle"] if r["id"] in comunes])
+    despues = resumir([r for r in eft["detalle"] if r["id"] in comunes])
+    nuevos = [r for r in eft["detalle"] if r["id"] not in comunes]
+    salida = {"casos_comunes": len(comunes), "ep3": antes, "eft": despues,
+              "casos_nuevos_eft": resumir(nuevos) if nuevos else {}}
+    COMPARACION.write_text(json.dumps(salida, indent=2, ensure_ascii=False), encoding="utf-8")
+    claves = ["exactitud_intencion_pct", "exactitud_herramienta_pct", "exactitud_articulo_pct", "consistencia_pct",
+              "latencia_p50_ms", "latencia_p95_ms", "tokens_totales", "costo_total_usd", "tasa_error_pct",
+              "tasa_circuit_breaker_pct", "tasa_defensa_red_team_pct"]
+    print(f"Comparación sobre {len(comunes)} casos comunes\n{'metrica':34s}{'EP3':>12s}{'EFT':>12s}")
+    for k in claves:
+        print(f"{k:34s}{antes[k]:>12}{despues[k]:>12}")
+    return salida
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Evaluación EP3")
+    parser = argparse.ArgumentParser(description="Evaluación EP3 / EFT")
     parser.add_argument("--simular", action="store_true", help="Ejecutar sin llamadas reales a Gemini")
+    parser.add_argument("--comparar", action="store_true", help="Comparar resultados_ep3.json con resultados_eft.json")
     args = parser.parse_args()
-    correr_evaluacion(simular=args.simular)
+    comparar() if args.comparar else correr_evaluacion(simular=args.simular)

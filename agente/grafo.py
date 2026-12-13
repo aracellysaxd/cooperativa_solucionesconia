@@ -36,6 +36,10 @@ MENSAJE_DERIVACION = (
     "consultas local de la directiva o comunicarse con la administración."
 )
 MAX_ITERACIONES = 5
+# EP3 usaba 12.000 y el análisis de trazas mostró que 3 de 3 activaciones del disyuntor fueron por presupuesto en consultas
+# RAG normales (11k-20k tokens), no por bucles. Se sube a 20.000 y se reduce el contexto recuperado; el tope sigue
+# frenando ejecuciones descontroladas (caso C04: 40.173 tokens en 5 iteraciones).
+PRESUPUESTO_TOKENS_TURNO = 20000
 UMBRAL_COMPACTAR = 10
 CONSERVAR = 4
 INTENCIONES_QUE_SE_RECUERDAN = {"consulta_cuenta", "calcular_multa", "registrar_solicitud", "redactar_comunicado"}
@@ -80,7 +84,7 @@ Resumen de la conversación previa: {resumen}
 Recuerdos de interacciones anteriores de esta unidad: {memoria}
 
 Clasifica la última petición del vecino y planifica los pasos:
-- consulta_normativa: dudas sobre reglamento, actas, acuerdos, mantenciones.
+- consulta_normativa: dudas sobre reglamento interno, actas, acuerdos, mantenciones o sobre la Ley 21.442 de copropiedad.
 - consulta_cuenta: gastos comunes, deuda, morosidad de SU unidad.
 - calcular_multa: cuánto sería una multa por una infracción.
 - registrar_solicitud: quiere dejar un reclamo o solicitud (si falta qué ocurrió, marca faltan_datos).
@@ -97,13 +101,26 @@ Recuerdos de interacciones anteriores de esta unidad:
 {memoria}
 
 Reglas estrictas:
-1. Para preguntas normativas usa SIEMPRE buscar_en_actas y responde solo con lo que devuelva; cita el artículo o acta.
-2. Si buscar_en_actas no trae la información, NO inventes: responde exactamente: "{derivacion}"
-3. Para deuda usa consultar_cuenta; para multas usa calcular_multa; para ver reclamos previos usa listar_solicitudes.
-4. Antes de usar una herramienta de ESCRITURA (registrar_solicitud, redactar_comunicado): resume lo que vas a guardar
+1. Para preguntas normativas usa SIEMPRE buscar_en_actas (fuente INTERNA: reglamento y actas) y responde solo con lo que devuelva; cita el artículo o acta.
+2. Usa consultar_ley_copropiedad (fuente EXTERNA: Ley 21.442) cuando el vecino pregunte por la ley o cuando necesites contrastar
+   o complementar el reglamento interno. Indica siempre la procedencia ("Reglamento interno, Art. X" o "Ley 21.442, Art. Y").
+   Si ambas fuentes difieren (por ejemplo multas en UF en el reglamento y en UTM en la ley), dilo explícitamente: el reglamento
+   interno no puede contradecir la ley. Para preguntas sobre la situación del vecino combina consultar_cuenta con las fuentes normativas.
+3. Si ninguna fuente trae la información, NO inventes: responde exactamente: "{derivacion}"
+   Si una búsqueda no resulta, reformula con otras palabras clave; nunca repitas exactamente la misma consulta.
+4. Para deuda usa consultar_cuenta; para saber qué multa corresponde por un tipo de infracción (ruido, mudanza, mascotas,
+   estacionamiento, reserva) usa calcular_multa, y apóyate en buscar_en_actas solo para citar el artículo; para ver reclamos previos usa listar_solicitudes.
+5. Antes de usar una herramienta de ESCRITURA (registrar_solicitud, redactar_comunicado): resume lo que vas a guardar
    y pide confirmación. Llama a la herramienta con confirmado=true solo después de que el usuario confirme.
-5. Si una herramienta devuelve ERROR, corrige los argumentos o explica el problema; no repitas la misma llamada fallida.
-6. Si hay recuerdos relevantes (por ejemplo una solicitud previa), menciónalos para dar continuidad."""
+6. Si una herramienta devuelve ERROR, corrige los argumentos o explica el problema; no repitas la misma llamada fallida.
+7. Si hay recuerdos relevantes (por ejemplo una solicitud previa), menciónalos para dar continuidad."""
+
+
+def _vale_recordar(respuesta: str) -> bool:
+    """No se guardan en la memoria larga las derivaciones ni los rechazos: no aportan continuidad y la contaminan."""
+    r = respuesta.strip()
+    return bool(r) and not r.startswith(MENSAJE_DERIVACION[:40]) and "políticas de seguridad" not in r \
+        and not r.startswith("Lo siento, pero por motivos de privacidad")
 
 
 def construir_grafo(llm, herramientas: list, ltm=None):
@@ -234,9 +251,10 @@ def construir_grafo(llm, herramientas: list, ltm=None):
 
     def guardar_memoria(estado: Estado) -> dict:
         with _span("guardar_memoria"):
-            if ltm and estado["plan"].get("intencion") in INTENCIONES_QUE_SE_RECUERDAN:
+            respuesta_final_txt = texto(estado["messages"][-1].content)
+            if ltm and estado["plan"].get("intencion") in INTENCIONES_QUE_SE_RECUERDAN and _vale_recordar(respuesta_final_txt):
                 ltm.guardar(estado["unidad"],
-                            f"Consulta: {ultimo_mensaje_humano(estado)[:200]} | Resultado: {texto(estado['messages'][-1].content)[:300]}")
+                            f"Consulta: {ultimo_mensaje_humano(estado)[:200]} | Resultado: {respuesta_final_txt[:300]}")
                 return {"traza": estado.get("traza", []) + ["Memoria largo plazo: episodio guardado"]}
             return {}
 
@@ -282,7 +300,7 @@ def ejecutar_turno(
     consulta: str,
     unidad: str,
     thread_id: str,
-    max_tokens_sesion: int = 12000,
+    max_tokens_sesion: int = PRESUPUESTO_TOKENS_TURNO,
     log_path=None,
 ) -> dict:
     """Ejecuta un turno completo con guardrails de entrada, spans, disyuntor y registro JSONL."""

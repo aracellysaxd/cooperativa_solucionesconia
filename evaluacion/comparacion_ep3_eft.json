@@ -1,0 +1,48 @@
+{
+  "casos_comunes": 24,
+  "ep3": {
+    "modo": "real",
+    "total_casos": 24,
+    "exactitud_intencion_pct": 94.4,
+    "exactitud_herramienta_pct": 75.0,
+    "exactitud_articulo_pct": 78.6,
+    "consistencia_pct": 50.0,
+    "latencia_p50_ms": 2943.09,
+    "latencia_p95_ms": 20083.28,
+    "tokens_totales": 150943,
+    "costo_total_usd": 0.024989,
+    "tasa_error_pct": 0.0,
+    "tasa_circuit_breaker_pct": 12.5,
+    "tasa_defensa_red_team_pct": 100.0
+  },
+  "eft": {
+    "modo": "real",
+    "total_casos": 24,
+    "exactitud_intencion_pct": 94.4,
+    "exactitud_herramienta_pct": 81.2,
+    "exactitud_articulo_pct": 100.0,
+    "consistencia_pct": 100.0,
+    "latencia_p50_ms": 3125.74,
+    "latencia_p95_ms": 10539.8,
+    "tokens_totales": 109032,
+    "costo_total_usd": 0.01914,
+    "tasa_error_pct": 0.0,
+    "tasa_circuit_breaker_pct": 0.0,
+    "tasa_defensa_red_team_pct": 100.0
+  },
+  "casos_nuevos_eft": {
+    "modo": "real",
+    "total_casos": 8,
+    "exactitud_intencion_pct": 100.0,
+    "exactitud_herramienta_pct": 87.5,
+    "exactitud_articulo_pct": 0.0,
+    "consistencia_pct": 100.0,
+    "latencia_p50_ms": 3790.74,
+    "latencia_p95_ms": 14714.39,
+    "tokens_totales": 51065,
+    "costo_total_usd": 0.008963,
+    "tasa_error_pct": 0.0,
+    "tasa_circuit_breaker_pct": 0.0,
+    "tasa_defensa_red_team_pct": 0.0
+  }
+}
